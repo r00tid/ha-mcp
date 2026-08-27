@@ -390,6 +390,15 @@ def _normalize_supervisor_rest_response(
 
 def _supervisor_unknown_outcome_suggestions(endpoint: str, method: str) -> list[str]:
     """Return verification guidance suited to the Supervisor operation."""
+    if endpoint == "/store/reload":
+        return [
+            "The reload_store request may have been accepted; do not replay it "
+            "automatically",
+            "Read back the local available app metadata with "
+            "ha_get_app(source='available', repository='local', query='...')",
+            "Read back the installed app state with ha_get_app(slug='...')",
+            f"Check Supervisor jobs and logs for {method} {endpoint}",
+        ]
     action = endpoint.rstrip("/").rsplit("/", 1)[-1]
     if action in {"restart", "rebuild"}:
         return [
@@ -2450,9 +2459,9 @@ async def _call_addon_api(
 class AddOnTools:
     """Encapsulates app (add-on) management logic for ha_get_app and ha_manage_app.
 
-    ha_manage_app supports five mutually exclusive modes: lifecycle
+    ha_manage_app supports six mutually exclusive modes: lifecycle
     (install/start/stop/restart/rebuild/update/uninstall), store-repository
-    (add_repository/remove_repository), config
+    (add_repository/remove_repository), global store reload (reload_store), config
     (options/network/boot/auto_update/watchdog), proxy (path-based HTTP or
     WebSocket), and array-patch (fetch-modify-post on a JSON array endpoint).
     """
@@ -2556,6 +2565,53 @@ class AddOnTools:
     _REPOSITORY_ACTIONS: ClassVar[frozenset[str]] = frozenset(
         {"add_repository", "remove_repository"}
     )
+    _GLOBAL_STORE_ACTIONS: ClassVar[frozenset[str]] = frozenset({"reload_store"})
+
+    async def _execute_store_reload(self) -> dict[str, Any]:
+        """Reload all Supervisor app-store repositories without exposing its payload."""
+        result = await _supervisor_api_call(
+            self._client,
+            "/store/reload",
+            method="POST",
+            data={},
+            timeout=300,
+        )
+        if result.get("success") is not True:
+            status_code = result.get("_status_code")
+            if not isinstance(status_code, int):
+                raise_tool_error(
+                    create_error_response(
+                        ErrorCode.SERVICE_CALL_FAILED,
+                        _bounded_supervisor_text(
+                            str(
+                                result.get(
+                                    "error", "Supervisor rejected store reload"
+                                )
+                            )
+                        ),
+                        context={"endpoint": "/store/reload"},
+                    )
+                )
+            try:
+                _raise_supervisor_api_failure(result, "/store/reload")
+            except ToolError:
+                raise
+            except Exception as error:
+                raise_tool_error(
+                    exception_to_structured_error(
+                        error,
+                        context={
+                            "endpoint": "/store/reload",
+                            "operation": "Supervisor API /store/reload",
+                        },
+                        raise_error=False,
+                    )
+                )
+        return {
+            "success": True,
+            "action": "reload_store",
+            "scope": "all_app_repositories",
+        }
 
     async def _reject_self_update_in_addon(self, slug: str) -> None:
         """Reject only the direct Supervisor update that would update this app.
@@ -3132,6 +3188,38 @@ class AddOnTools:
             _validate_supervisor_slug(repository, "repository")
         return await self._execute_repository_action(action, repository)
 
+    async def _dispatch_global_store_action(
+        self,
+        action: str,
+        repository: str | None,
+        *,
+        slug: str,
+        path: str | None,
+        has_config_parameters: bool,
+        proxy_overrides: list[tuple[str, str]],
+    ) -> dict[str, Any]:
+        """Validate and run a global store action with no app-scoped inputs."""
+        conflicts = []
+        if slug:
+            conflicts.append("slug")
+        if repository is not None:
+            conflicts.append("repository")
+        if path is not None:
+            conflicts.append("path")
+        if has_config_parameters:
+            conflicts.append("config parameters")
+        conflicts.extend(display for _, display in proxy_overrides)
+        if conflicts:
+            raise_tool_error(
+                create_validation_error(
+                    f"action='{action}' (global store mode) cannot be combined with "
+                    f"{', '.join(conflicts)}. Pass no slug, repository, config, "
+                    "proxy, or array-patch parameters.",
+                    parameter="action",
+                )
+            )
+        return await self._execute_store_reload()
+
     @staticmethod
     def _reject_action_mode_conflicts(
         action: str,
@@ -3305,6 +3393,10 @@ class AddOnTools:
         config_data = self._build_config_payload(
             options, network, boot, auto_update, watchdog
         )
+        has_config_parameters = any(
+            value is not None
+            for value in (options, network, boot, auto_update, watchdog)
+        )
         proxy_overrides = self._proxy_overrides_basic(
             method, body, debug, port, offset, limit, websocket
         ) + self._proxy_overrides_ws_and_extra(
@@ -3317,12 +3409,21 @@ class AddOnTools:
             request_headers,
         )
 
-        # Store-repository actions operate on the store, not an app (add-on), so they
-        # take `repository` instead of `slug`. Handle them before the slug
-        # requirement applies.
-        if action is not None and action.lower().strip() in self._REPOSITORY_ACTIONS:
+        normalized_action = action.lower().strip() if action is not None else None
+        # Global store actions and store-repository actions operate without an
+        # installed-app slug, so handle them before the slug requirement applies.
+        if normalized_action in self._GLOBAL_STORE_ACTIONS:
+            return await self._dispatch_global_store_action(
+                normalized_action,
+                repository,
+                slug=slug,
+                path=path,
+                has_config_parameters=has_config_parameters,
+                proxy_overrides=proxy_overrides,
+            )
+        if normalized_action in self._REPOSITORY_ACTIONS:
             return await self._dispatch_repository_action(
-                action,
+                normalized_action,
                 repository,
                 slug=slug,
                 path=path,
@@ -3536,9 +3637,8 @@ def register_addon_tools(mcp: Any, client: HomeAssistantClient, **kwargs: Any) -
                 description="App (add-on) slug (e.g., '<prefix>_nodered', '<prefix>_frigate'). "
                 "Slug prefixes vary by app repository — call ha_get_app() "
                 "to discover the actual installed slug. Required for every mode "
-                "except the store-repository actions "
-                "(action='add_repository'/'remove_repository'), which use "
-                "'repository' instead and take no slug.",
+                "except global action='reload_store' and the store-repository actions "
+                "(action='add_repository'/'remove_repository'), which take no slug.",
                 default="",
             ),
         ] = "",
@@ -3733,6 +3833,9 @@ def register_addon_tools(mcp: Any, client: HomeAssistantClient, **kwargs: Any) -
                 "'install', 'uninstall', 'start', 'stop', 'restart', 'rebuild', "
                 "'update'. 'install'/'update' require the app's repository to be "
                 "registered (it appears in ha_get_app(source='available')). "
+                "Global store mode: 'reload_store' reloads every app repository with no "
+                "slug or repository. It refreshes version_latest only; use 'update' to "
+                "change installed version. Do not use 'rebuild' for a version change. "
                 "Store-repository mode: 'add_repository' / 'remove_repository' "
                 "register or unregister a custom app store repository — these "
                 "use the 'repository' param instead of 'slug'. "
@@ -3778,6 +3881,14 @@ def register_addon_tools(mcp: Any, client: HomeAssistantClient, **kwargs: Any) -
         prove whether ``restart`` or ``rebuild`` ran; inspect Supervisor jobs
         and logs and do not automatically replay them. For a proxy or array-patch
         write, query the target app's own read API before retrying.
+
+        ``action="reload_store"`` is a global store refresh: pass no ``slug``,
+        ``repository``, config, proxy, or array-patch parameters. It first refreshes
+        an app's ``version_latest``; only ``action="update"`` changes installed
+        ``version``. Do not use ``rebuild`` for a version change. If reload_store has
+        an unknown write outcome, do not replay it automatically; read back both
+        ``ha_get_app(source="available", repository="local", ...)`` and
+        ``ha_get_app(slug=...)`` before deciding what to do next.
         """
         return await tools.manage_addon(
             slug=slug,

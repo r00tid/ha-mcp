@@ -51,12 +51,16 @@ class TestAddonStructure:
         for field in required_fields:
             assert field in config, f"Missing required field: {field}"
 
-        # Verify add-on version matches package version (synced by semantic-release)
+        # The forked app has a Supervisor-visible runtime-fix version. Its Python
+        # package remains the reviewed upstream package and is never published
+        # from this candidate workflow.
         with open("pyproject.toml", "rb") as f:
             pyproject = tomllib.load(f)
-        expected_version = pyproject["project"]["version"]
-        assert config["version"] == expected_version, (
-            f"Add-on version {config['version']} should match package version {expected_version}"
+        assert pyproject["project"]["version"] == "8.3.0", (
+            "runtime-fix candidate must retain its exact reviewed package base"
+        )
+        assert config["version"] == "8.3.0.dev2436-andre.1", (
+            "runtime-fix candidate must expose its distinct Supervisor version"
         )
 
         # Verify essential configurations
@@ -64,13 +68,19 @@ class TestAddonStructure:
         assert config["homeassistant_api"] is True, "homeassistant_api required"
 
         # Verify image field uses per-architecture naming
-        assert config["image"] == "ghcr.io/homeassistant-ai/ha-mcp-addon-{arch}", (
+        assert config["image"] == "ghcr.io/r00tid/ha-mcp-addon-{arch}", (
             "image field must use per-architecture naming with {arch} placeholder"
         )
 
         # Verify port configuration (fixed internal port)
         assert "ports" in config, "ports section required for HTTP transport"
         assert "9583/tcp" in config["ports"], "port 9583/tcp must be exposed"
+        assert config["ports"]["9583/tcp"] == 9584, (
+            "runtime-fix candidate must map internal MCP port 9583 to host port 9584"
+        )
+        assert config["host_network"] is False, (
+            "runtime-fix candidate must use bridge networking for the parallel probe"
+        )
 
         # Verify ingress is enabled so the stable add-on exposes the web
         # Settings UI ("Open Web UI" button). This must stay declared here —

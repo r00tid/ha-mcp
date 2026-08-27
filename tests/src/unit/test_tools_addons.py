@@ -1,5 +1,6 @@
 """Unit tests for add-on tools (AddOnTools, manage_addon, _validate_addon_access, _call_addon_api, _call_addon_ws, list_addons)."""
 
+import inspect
 import json
 import ssl
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5685,6 +5686,250 @@ def _manage_addon_kwargs(**overrides):
     }
     base.update(overrides)
     return base
+
+
+class TestManageAddonStoreReload:
+    """Global store-reload action via Supervisor."""
+
+    def _tools(self):
+        from ha_mcp.tools.tools_addons import AddOnTools
+
+        return AddOnTools(_make_mock_client())
+
+    @pytest.mark.asyncio
+    async def test_reload_store_posts_empty_body_with_long_timeout(self):
+        """reload_store is one global POST with a 300-second Supervisor budget."""
+        tools = self._tools()
+        with patch(
+            "ha_mcp.tools.tools_addons._supervisor_api_call",
+            new_callable=AsyncMock,
+            return_value={"success": True, "result": {"unredacted": "payload"}},
+        ) as supervisor_call:
+            result = await tools.manage_addon(
+                **_manage_addon_kwargs(action="reload_store")
+            )
+
+        supervisor_call.assert_awaited_once_with(
+            tools._client,
+            "/store/reload",
+            method="POST",
+            data={},
+            timeout=300,
+        )
+        assert result == {
+            "success": True,
+            "action": "reload_store",
+            "scope": "all_app_repositories",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("supervisor_result", "expected_code"),
+        [
+            pytest.param(
+                {
+                    "success": False,
+                    "error": "forbidden",
+                    "_status_code": 403,
+                    "_response_data": {"secret": "must-not-leak"},
+                },
+                "AUTH_INSUFFICIENT_PERMISSIONS",
+                id="http-403",
+            ),
+            pytest.param(
+                {
+                    "success": False,
+                    "error": "bad request",
+                    "_status_code": 400,
+                },
+                "SERVICE_CALL_FAILED",
+                id="http-400",
+            ),
+            pytest.param(
+                {"success": False, "error": "reload rejected"},
+                "SERVICE_CALL_FAILED",
+                id="core-bridge-without-status",
+            ),
+        ],
+    )
+    async def test_reload_store_rejects_failed_supervisor_result(
+        self, supervisor_result, expected_code
+    ):
+        """A rejected Supervisor result must never be relabelled as a reload success."""
+        tools = self._tools()
+        with (
+            patch(
+                "ha_mcp.tools.tools_addons._supervisor_api_call",
+                new_callable=AsyncMock,
+                return_value=supervisor_result,
+            ),
+            pytest.raises(ToolError) as exc_info,
+        ):
+            await tools.manage_addon(**_manage_addon_kwargs(action="reload_store"))
+
+        payload = _parse_tool_error(exc_info)
+        assert payload["success"] is False
+        assert payload["error"]["code"] == expected_code
+        assert payload["endpoint"] == "/store/reload"
+        assert "must-not-leak" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("parameter", "value"),
+        [
+            pytest.param("slug", "core_ssh", id="slug"),
+            pytest.param("repository", "local", id="repository"),
+            pytest.param("path", "/info", id="path"),
+            pytest.param("options", {}, id="empty-options"),
+            pytest.param("network", {}, id="empty-network"),
+            pytest.param("boot", "manual", id="boot"),
+            pytest.param("auto_update", True, id="auto-update"),
+            pytest.param("watchdog", True, id="watchdog"),
+            pytest.param("method", "POST", id="method"),
+            pytest.param("body", {"probe": True}, id="body"),
+            pytest.param("debug", True, id="debug"),
+            pytest.param("port", 8123, id="port"),
+            pytest.param("offset", 1, id="offset"),
+            pytest.param("limit", 1, id="limit"),
+            pytest.param("websocket", True, id="websocket"),
+            pytest.param("wait_for_close", False, id="wait-for-close"),
+            pytest.param("message_limit", 1, id="message-limit"),
+            pytest.param("message_offset", 1, id="message-offset"),
+            pytest.param("summarize", False, id="summarize"),
+            pytest.param("python_transform", "response = response", id="transform"),
+            pytest.param("array_patch", {"operations": []}, id="array-patch"),
+            pytest.param("request_headers", {"X-Test": "value"}, id="headers"),
+        ],
+    )
+    async def test_reload_store_rejects_every_scoped_parameter(
+        self, parameter, value
+    ):
+        """reload_store has no app, config, proxy, or array-patch scope."""
+        tools = self._tools()
+        kwargs = _manage_addon_kwargs(action="reload_store")
+        kwargs[parameter] = value
+
+        with (
+            patch(
+                "ha_mcp.tools.tools_addons._supervisor_api_call",
+                new_callable=AsyncMock,
+            ) as supervisor_call,
+            pytest.raises(ToolError) as exc_info,
+        ):
+            await tools.manage_addon(**kwargs)
+
+        payload = _parse_tool_error(exc_info)
+        assert payload["error"]["code"] == "VALIDATION_FAILED"
+        assert "global store mode" in payload["error"]["message"]
+        expected_conflict = (
+            "config parameters"
+            if parameter in {"options", "network", "boot", "auto_update", "watchdog"}
+            else parameter
+        )
+        assert expected_conflict in str(exc_info.value)
+        supervisor_call.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(httpx.ReadTimeout("read timed out"), id="timeout"),
+            pytest.param(
+                httpx.Response(307, headers={"location": "/store/reload"}),
+                id="redirect",
+            ),
+            pytest.param(httpx.Response(503, text="service unavailable"), id="server-error"),
+        ],
+    )
+    async def test_reload_store_unknown_outcome_is_not_replayed_and_names_readbacks(
+        self, monkeypatch, failure
+    ):
+        """Timeouts, redirects, and 5xx keep reload outcome unknown after one POST."""
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "test-supervisor-token")
+        tools = self._tools()
+        direct_client = AsyncMock()
+        if isinstance(failure, Exception):
+            direct_client.request.side_effect = failure
+        else:
+            direct_client.request.return_value = failure
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=direct_client)
+        context.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "ha_mcp.tools.tools_addons.make_supervisor_httpx_client",
+                return_value=context,
+            ),
+            pytest.raises(ToolError) as exc_info,
+        ):
+            await tools.manage_addon(**_manage_addon_kwargs(action="reload_store"))
+
+        payload = _parse_tool_error(exc_info)
+        assert payload["outcome"] == "unknown"
+        assert payload["method"] == "POST"
+        assert payload["endpoint"] == "/store/reload"
+        suggestions = " ".join(payload["error"]["suggestions"])
+        assert "do not replay" in suggestions.lower()
+        assert "ha_get_app(source='available', repository='local'" in suggestions
+        assert "ha_get_app(slug='...')" in suggestions
+        direct_client.request.assert_awaited_once_with("POST", "/store/reload", json={})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "endpoint", "timeout"),
+        [
+            pytest.param("install", "/store/addons/core_ssh/install", 1800),
+            pytest.param("update", "/store/addons/core_ssh/update", 1800),
+            pytest.param("rebuild", "/addons/core_ssh/rebuild", 1800),
+            pytest.param("start", "/addons/core_ssh/start", 120),
+            pytest.param("stop", "/addons/core_ssh/stop", 60),
+            pytest.param("restart", "/addons/core_ssh/restart", 120),
+            pytest.param("uninstall", "/addons/core_ssh/uninstall", 120),
+        ],
+    )
+    async def test_existing_lifecycle_action_dispatches_are_unchanged(
+        self, action, endpoint, timeout
+    ):
+        """Adding reload_store must not alter any pre-existing lifecycle route."""
+        tools = self._tools()
+        with patch(
+            "ha_mcp.tools.tools_addons._supervisor_api_call",
+            new_callable=AsyncMock,
+            return_value={"success": True, "result": {}},
+        ) as supervisor_call:
+            result = await tools.manage_addon(
+                **_manage_addon_kwargs(slug="core_ssh", action=action)
+            )
+
+        assert result["action"] == action
+        supervisor_call.assert_awaited_once_with(
+            tools._client, endpoint, method="POST", timeout=timeout
+        )
+
+    def test_reload_store_tool_description_explains_update_and_rebuild_contract(self):
+        """The public tool prose distinguishes metadata refresh from version update."""
+        from ha_mcp.tools.tools_addons import register_addon_tools
+
+        captured: dict[str, object] = {}
+
+        class MockMCP:
+            def tool(self, *args, **kwargs):
+                def decorator(function):
+                    captured[function.__name__] = function
+                    return function
+
+                return decorator
+
+        register_addon_tools(MockMCP(), _make_mock_client())
+        tool = captured["ha_manage_app"]
+        while (wrapped := getattr(tool, "__wrapped__", None)) is not None:
+            tool = wrapped
+        description = inspect.getdoc(tool) or ""
+        assert 'action="reload_store"' in description
+        assert "version_latest" in description
+        assert 'action="update"' in description
+        assert "Do not use ``rebuild`` for a version change." in description
 
 
 class TestManageAddonRepositoryAction:
