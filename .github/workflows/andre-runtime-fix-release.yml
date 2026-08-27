@@ -1,0 +1,296 @@
+name: Andre Runtime Fix Release Provenance
+
+on:
+  push:
+    tags:
+      - "v8.3.0.dev2436-andre.1"
+
+permissions: {}
+
+jobs:
+  verify-candidate:
+    name: Verify immutable candidate source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.contract.outputs.source_sha }}
+      version: ${{ steps.contract.outputs.version }}
+      tag: ${{ steps.contract.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: true
+
+      - id: contract
+        name: Verify source and manifest contract
+        env:
+          APPROVED_PATCH_SHA256: b1f917b2b2a30f403d09d5d9408a17f96b72e52ed37f264c6d9465ff3a9732fa
+          BASE_SHA: af7a4d058a12f915e37667a6d6819d694fbe13fb
+          CANDIDATE_TAG: v8.3.0.dev2436-andre.1
+          CANDIDATE_VERSION: 8.3.0.dev2436-andre.1
+          EXPECTED_SUBMODULE_SHA: 191cfec77fb33a7e34a6f946bddfad68090324e4
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_REF_TYPE" = "tag"
+          test "$GITHUB_REF_NAME" = "$CANDIDATE_TAG"
+          SOURCE_SHA=$(git rev-list -n 1 "$CANDIDATE_TAG")
+          git merge-base --is-ancestor "$BASE_SHA" "$SOURCE_SHA"
+
+          PATCH_SHA=$(git diff --binary "$BASE_SHA" "$SOURCE_SHA" -- \
+            src/ha_mcp/tools/tools_addons.py \
+            tests/src/unit/test_tools_addons.py | sha256sum | awk '{print $1}')
+          test "$PATCH_SHA" = "$APPROVED_PATCH_SHA256"
+
+          test "$(git -C src/ha_mcp/resources/skills-vendor rev-parse HEAD)" = \
+            "$EXPECTED_SUBMODULE_SHA"
+
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          expected_files = [
+              ".github/workflows/andre-runtime-fix-release.yml",
+              "homeassistant-addon/config.yaml",
+              "repository.yaml",
+              "src/ha_mcp/tools/tools_addons.py",
+              "tests/addon/test_addon_structure.py",
+              "tests/src/unit/test_tools_addons.py",
+          ]
+          source_sha = subprocess.check_output(
+              ["git", "rev-list", "-n", "1", os.environ["CANDIDATE_TAG"]], text=True
+          ).strip()
+          changed_files = subprocess.check_output(
+              ["git", "diff", "--name-only", os.environ["BASE_SHA"], source_sha], text=True
+          ).splitlines()
+          if sorted(changed_files) != expected_files:
+              raise SystemExit(
+                  f"candidate file scope mismatch: {sorted(changed_files)!r} != {expected_files!r}"
+              )
+
+          config = Path("homeassistant-addon/config.yaml").read_text(encoding="utf-8")
+          required = (
+              'name: "Home Assistant MCP Server (Andre Runtime Fix)"',
+              f'version: "{os.environ["CANDIDATE_VERSION"]}"',
+              'url: "https://github.com/r00tid/ha-mcp"',
+              'image: "ghcr.io/r00tid/ha-mcp-addon-{arch}"',
+              "boot: manual",
+              "host_network: false",
+              "  9583/tcp: 9584",
+              "hassio_api: true",
+              "hassio_role: manager",
+              "homeassistant_api: true",
+              "ingress: true",
+              "ingress_port: 9583",
+              "ingress_stream: true",
+          )
+          missing = [entry for entry in required if entry not in config]
+          if missing:
+              raise SystemExit(f"candidate manifest contract missing: {missing!r}")
+          PY
+
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$CANDIDATE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$CANDIDATE_TAG" >> "$GITHUB_OUTPUT"
+
+  build-and-sbom:
+    name: Build and bind SBOM (${{ matrix.arch }})
+    needs: verify-candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    env:
+      IMAGE_NAME: ghcr.io/r00tid/ha-mcp-addon-${{ matrix.arch }}
+      VERSION: ${{ needs.verify-candidate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify-candidate.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: true
+
+      - name: Verify checked-out release commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ needs.verify-candidate.outputs.source_sha }}"
+          test "$(git -C src/ha_mcp/resources/skills-vendor rev-parse HEAD)" = \
+            "191cfec77fb33a7e34a6f946bddfad68090324e4"
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: build
+        name: Build and push immutable image tag
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ./homeassistant-addon/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
+          build-args: |
+            BUILD_VERSION=${{ env.VERSION }}
+            BUILD_ARCH=${{ matrix.arch }}
+          labels: |
+            io.hass.name=Home Assistant MCP Server (Andre Runtime Fix)
+            io.hass.description=AI assistant integration via Model Context Protocol
+            io.hass.version=${{ env.VERSION }}
+            io.hass.type=addon
+            io.hass.arch=${{ matrix.arch }}
+            org.opencontainers.image.revision=${{ needs.verify-candidate.outputs.source_sha }}
+            org.opencontainers.image.source=https://github.com/r00tid/ha-mcp
+
+      - id: image
+        name: Record pushed digest
+        run: |
+          set -euo pipefail
+          digest='${{ steps.build.outputs.digest }}'
+          test -n "$digest"
+          case "$digest" in sha256:*) ;; *) exit 1 ;; esac
+          image_ref="${IMAGE_NAME}@${digest}"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image_ref=$image_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Generate CycloneDX SBOM against pushed digest
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.image.outputs.image_ref }}
+          format: cyclonedx-json
+          output-file: release-evidence/sbom-${{ matrix.arch }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Verify SBOM digest binding and record evidence
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          IMAGE_REF: ${{ steps.image.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          sbom="release-evidence/sbom-${{ matrix.arch }}.cdx.json"
+          test -s "$sbom"
+          grep -F "$DIGEST" "$sbom" >/dev/null
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          arch = "${{ matrix.arch }}"
+          sbom = Path(f"release-evidence/sbom-{arch}.cdx.json")
+          json.loads(sbom.read_text(encoding="utf-8"))
+          evidence = {
+              "architecture": arch,
+              "image": os.environ["IMAGE_REF"],
+              "digest": os.environ["DIGEST"],
+              "sbom_file": sbom.name,
+              "sbom_sha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
+          }
+          Path(f"release-evidence/image-{arch}.json").write_text(
+              json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: runtime-fix-release-evidence-${{ matrix.arch }}
+          path: release-evidence/
+          if-no-files-found: error
+
+  release-manifest:
+    name: Generate digest-bound release manifest
+    needs: [verify-candidate, build-and-sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: runtime-fix-release-evidence-*
+          path: release-evidence
+          merge-multiple: true
+
+      - name: Generate and validate release-manifest.json
+        env:
+          APPROVED_PATCH_SHA256: b1f917b2b2a30f403d09d5d9408a17f96b72e52ed37f264c6d9465ff3a9732fa
+          BASE_SHA: af7a4d058a12f915e37667a6d6819d694fbe13fb
+          SOURCE_SHA: ${{ needs.verify-candidate.outputs.source_sha }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          VERSION: ${{ needs.verify-candidate.outputs.version }}
+          SUBMODULE_SHA: 191cfec77fb33a7e34a6f946bddfad68090324e4
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          evidence_dir = Path("release-evidence")
+          images = {}
+          for arch in ("amd64", "aarch64"):
+              record_path = evidence_dir / f"image-{arch}.json"
+              record = json.loads(record_path.read_text(encoding="utf-8"))
+              if record["architecture"] != arch:
+                  raise SystemExit(f"unexpected architecture in {record_path}")
+              if not record["digest"].startswith("sha256:"):
+                  raise SystemExit(f"non-digest image reference for {arch}")
+              sbom_path = evidence_dir / record["sbom_file"]
+              actual_hash = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+              if actual_hash != record["sbom_sha256"]:
+                  raise SystemExit(f"SBOM hash mismatch for {arch}")
+              if record["digest"] not in sbom_path.read_text(encoding="utf-8"):
+                  raise SystemExit(f"SBOM is not bound to pushed digest for {arch}")
+              images[arch] = {
+                  "reference": record["image"],
+                  "digest": record["digest"],
+                  "sbom": {
+                      "format": "cyclonedx-json",
+                      "file": record["sbom_file"],
+                      "sha256": actual_hash,
+                  },
+              }
+
+          manifest = {
+              "schema_version": 1,
+              "release": {
+                  "candidate_version": os.environ["VERSION"],
+                  "tag": os.environ["TAG"],
+                  "final_commit": os.environ["SOURCE_SHA"],
+              },
+              "source": {
+                  "upstream_base": os.environ["BASE_SHA"],
+                  "approved_patch_sha256": os.environ["APPROVED_PATCH_SHA256"],
+                  "skills_vendor_submodule": os.environ["SUBMODULE_SHA"],
+              },
+              "images": images,
+          }
+          Path("release-manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          test -s release-manifest.json
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-manifest
+          path: release-manifest.json
+          if-no-files-found: error
